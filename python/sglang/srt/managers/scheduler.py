@@ -591,15 +591,18 @@ class Scheduler(
         self.idle_sleeper = None
 
         class SenderWrapper:
-            def __init__(self, socket: zmq.Socket):
+            def __init__(self, socket: zmq.Socket, name: str = "unknown"):
                 self.socket = socket
+                self.name = name
 
             def send_output(
                 self,
                 output: Union[BaseReq, BaseBatchReq],
                 recv_obj: Optional[Union[BaseReq, BaseBatchReq]] = None,
             ):
+                print(f"[DEBUG SenderWrapper.send_output] name={self.name}, output type={type(output).__name__}")
                 if self.socket is None:
+                    print(f"[DEBUG SenderWrapper.send_output] Socket is None! NOT SENDING!")
                     return
 
                 if (
@@ -610,12 +613,19 @@ class Scheduler(
                     # handle communicator reqs for multi-http worker case
                     output.http_worker_ipc = recv_obj.http_worker_ipc
 
+                print(f"[DEBUG SenderWrapper.send_output] Calling socket.send_pyobj()...")
                 self.socket.send_pyobj(output)
+                print(f"[DEBUG SenderWrapper.send_output] send_pyobj() completed!")
 
         if self.pp_rank == 0 and self.attn_tp_rank == 0:
+            print(f"[DEBUG SCHEDULER init_sockets] Initializing ZMQ sockets...")
+            print(f"[DEBUG SCHEDULER init_sockets] scheduler_input_ipc_name={port_args.scheduler_input_ipc_name}")
+            print(f"[DEBUG SCHEDULER init_sockets] tokenizer_ipc_name={port_args.tokenizer_ipc_name}")
+            print(f"[DEBUG SCHEDULER init_sockets] detokenizer_ipc_name={port_args.detokenizer_ipc_name}")
             self.recv_from_tokenizer = get_zmq_socket(
                 context, zmq.PULL, port_args.scheduler_input_ipc_name, False
             )
+            print(f"[DEBUG SCHEDULER init_sockets] Created recv_from_tokenizer (PULL) on {port_args.scheduler_input_ipc_name}")
             self.recv_from_rpc = get_zmq_socket(
                 context, zmq.DEALER, port_args.rpc_ipc_name, False
             )
@@ -623,19 +633,23 @@ class Scheduler(
             send_to_tokenizer = get_zmq_socket(
                 context, zmq.PUSH, port_args.tokenizer_ipc_name, False
             )
+            print(f"[DEBUG SCHEDULER init_sockets] Created send_to_tokenizer (PUSH) on {port_args.tokenizer_ipc_name}")
             if server_args.skip_tokenizer_init:
                 # Directly send to the TokenizerManager
                 send_to_detokenizer = get_zmq_socket(
                     context, zmq.PUSH, port_args.tokenizer_ipc_name, False
                 )
+                print(f"[DEBUG SCHEDULER init_sockets] Created send_to_detokenizer (PUSH) on {port_args.tokenizer_ipc_name} (skip_tokenizer_init=True)")
             else:
                 # Send to the DetokenizerManager
                 send_to_detokenizer = get_zmq_socket(
                     context, zmq.PUSH, port_args.detokenizer_ipc_name, False
                 )
+                print(f"[DEBUG SCHEDULER init_sockets] Created send_to_detokenizer (PUSH) on {port_args.detokenizer_ipc_name}")
 
-            self.send_to_tokenizer = SenderWrapper(send_to_tokenizer)
-            self.send_to_detokenizer = SenderWrapper(send_to_detokenizer)
+            self.send_to_tokenizer = SenderWrapper(send_to_tokenizer, "send_to_tokenizer")
+            self.send_to_detokenizer = SenderWrapper(send_to_detokenizer, "send_to_detokenizer")
+            print(f"[DEBUG SCHEDULER init_sockets] Created send_to_tokenizer and send_to_detokenizer wrappers")
 
             if self.server_args.sleep_on_idle:
                 self.idle_sleeper = IdleSleeper(
@@ -969,10 +983,14 @@ class Scheduler(
             self.process_input_requests(recv_reqs)
 
             if self._engine_paused:
+                print(f"[DEBUG SCHEDULER] Engine is PAUSED, skipping batch processing")
                 continue
 
             batch = self.get_next_batch_to_run()
             self.cur_batch = batch
+            
+            if recv_reqs or batch:
+                print(f"[DEBUG SCHEDULER event_loop] waiting_queue={len(self.waiting_queue)}, batch={'YES' if batch else 'NO'}, batch_size={len(batch.reqs) if batch else 0}")
 
             if batch:
                 result = self.run_batch(batch)
@@ -989,10 +1007,12 @@ class Scheduler(
     @DynamicGradMode()
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
+        print(f"[DEBUG SCHEDULER event_loop_overlap] STARTED!")
         self.result_queue: Deque[Tuple[ScheduleBatch, GenerationBatchResult]] = deque()
         disable_consecutive_prefill_overlap = (
             envs.SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP.get()
         )
+        loop_count = 0
 
         def pop_and_process():
             # Process the results of the last batch
@@ -1000,10 +1020,14 @@ class Scheduler(
             self.process_batch_result(tmp_batch, tmp_result)
 
         while True:
+            loop_count += 1
             recv_reqs = self.recv_requests()
+            if recv_reqs:
+                print(f"[DEBUG SCHEDULER event_loop_overlap] Loop #{loop_count}: recv_reqs={len(recv_reqs)}")
             self.process_input_requests(recv_reqs)
 
             if self._engine_paused:
+                print(f"[DEBUG SCHEDULER event_loop_overlap] Engine PAUSED, continuing...")
                 continue
 
             batch = self.get_next_batch_to_run()
@@ -1073,6 +1097,7 @@ class Scheduler(
                         if self.recv_limit_reached(len(recv_reqs)):
                             break
                         recv_req = self.recv_from_tokenizer.recv_pyobj(zmq.NOBLOCK)
+                        print(f"[DEBUG SCHEDULER recv_requests] Received from tokenizer: type={type(recv_req).__name__}")
                     except zmq.ZMQError:
                         break
                     recv_reqs.append(recv_req)
@@ -1169,6 +1194,11 @@ class Scheduler(
         return recv_reqs
 
     def process_input_requests(self, recv_reqs: List):
+        if recv_reqs:
+            print(f"[DEBUG SCHEDULER process_input] Processing {len(recv_reqs)} request(s):")
+            for i, req in enumerate(recv_reqs):
+                print(f"  [{i}] type={type(req).__name__}, rid={getattr(req, 'rid', 'N/A')}, input_ids_len={len(req.input_ids) if hasattr(req, 'input_ids') else 'N/A'}")
+                
         for recv_req in recv_reqs:
             # If it is a health check generation request and there are running requests, ignore it.
             if is_health_check_generate_req(recv_req) and (
@@ -1181,11 +1211,14 @@ class Scheduler(
 
             output = self._request_dispatcher(recv_req)
             if output is not None:
+                print(f"[DEBUG SCHEDULER] Dispatcher returned output type={type(output).__name__}")
                 if isinstance(output, RpcReqOutput):
                     if self.recv_from_rpc is not None:
                         self.recv_from_rpc.send_pyobj(output)
                 else:
+                    print(f"[DEBUG SCHEDULER] Sending output to tokenizer via send_to_tokenizer.send_output()")
                     self.send_to_tokenizer.send_output(output, recv_req)
+                    print(f"[DEBUG SCHEDULER] Output sent successfully!")
 
     def init_req_max_new_tokens(self, req):
         req.sampling_params.max_new_tokens = min(
@@ -2071,6 +2104,9 @@ class Scheduler(
             current_time = time.perf_counter()
             for req in batch.reqs:
                 req.time_stats.prefill_end_time_host = current_time
+                # Print TTFT (Time To First Token) for each request
+                ttft_ms = (req.time_stats.prefill_end_time_host - req.time_stats.prefill_start_time_host) * 1000
+                logger.info(f"[TTFT] rid={req.rid}, input_len={len(req.origin_input_ids)}, TTFT={ttft_ms:.2f}ms")
 
         return ret
 

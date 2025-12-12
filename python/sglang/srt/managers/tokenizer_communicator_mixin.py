@@ -92,23 +92,30 @@ class _Communicator(Generic[T]):
         self._result_event: Optional[asyncio.Event] = None
         self._result_values: Optional[List[T]] = None
         self._ready_queue: Deque[asyncio.Future] = deque()
+        self._debug_name = "unknown"
 
         assert mode in ["queueing", "watching"]
 
     async def queueing_call(self, obj: T):
+        print(f"[DEBUG _Communicator.queueing_call] Called with obj type={type(obj).__name__}")
         ready_event = asyncio.Event()
         if self._result_event is not None or len(self._ready_queue) > 0:
+            print(f"[DEBUG _Communicator.queueing_call] Waiting in queue (queue_len={len(self._ready_queue)})")
             self._ready_queue.append(ready_event)
             await ready_event.wait()
             assert self._result_event is None
             assert self._result_values is None
 
         if obj:
+            print(f"[DEBUG _Communicator.queueing_call] Sending obj via _sender.send_pyobj()...")
             self._sender.send_pyobj(obj)
+            print(f"[DEBUG _Communicator.queueing_call] Sent successfully!")
 
         self._result_event = asyncio.Event()
         self._result_values = []
+        print(f"[DEBUG _Communicator.queueing_call] Waiting for _result_event (fan_out={self._fan_out})...")
         await self._result_event.wait()
+        print(f"[DEBUG _Communicator.queueing_call] _result_event SET! Got {len(self._result_values)} results")
         result_values = self._result_values
         self._result_event = self._result_values = None
 
@@ -118,29 +125,41 @@ class _Communicator(Generic[T]):
         return result_values
 
     async def watching_call(self, obj):
+        print(f"[DEBUG _Communicator.watching_call] Called with obj type={type(obj).__name__}")
         if self._result_event is None:
             assert self._result_values is None
             self._result_values = []
             self._result_event = asyncio.Event()
 
             if obj:
+                print(f"[DEBUG _Communicator.watching_call] Sending obj via _sender.send_pyobj()...")
                 self._sender.send_pyobj(obj)
 
+        print(f"[DEBUG _Communicator.watching_call] Waiting for _result_event...")
         await self._result_event.wait()
+        print(f"[DEBUG _Communicator.watching_call] _result_event SET! Got results")
         result_values = copy.deepcopy(self._result_values)
         self._result_event = self._result_values = None
         return result_values
 
     async def __call__(self, obj):
+        print(f"[DEBUG _Communicator.__call__] mode={self._mode}, obj type={type(obj).__name__}")
         if self._mode == "queueing":
             return await self.queueing_call(obj)
         else:
             return await self.watching_call(obj)
 
     def handle_recv(self, recv_obj: T):
+        print(f"[DEBUG _Communicator.handle_recv] Received obj type={type(recv_obj).__name__}, current results={len(self._result_values) if self._result_values else 0}, fan_out={self._fan_out}")
+        if self._result_values is None:
+            print(f"[DEBUG _Communicator.handle_recv] ERROR: _result_values is None! This means no one is waiting for this response!")
+            return
         self._result_values.append(recv_obj)
         if len(self._result_values) == self._fan_out:
+            print(f"[DEBUG _Communicator.handle_recv] All results received! Setting _result_event...")
             self._result_event.set()
+        else:
+            print(f"[DEBUG _Communicator.handle_recv] Still waiting for more results ({len(self._result_values)}/{self._fan_out})")
 
     @staticmethod
     def merge_results(results):
@@ -154,6 +173,7 @@ class TokenizerCommunicatorMixin:
     """Mixin class for TokenizerManager to handle communication with the scheduler."""
 
     def init_communicators(self: TokenizerManager, server_args: ServerArgs):
+        print(f"[DEBUG init_communicators] Creating communicators with dp_size={server_args.dp_size}")
         # Communicators
         self.init_weights_update_group_communicator = _Communicator(
             self.send_to_scheduler, server_args.dp_size
@@ -194,6 +214,7 @@ class TokenizerCommunicatorMixin:
         self.flush_cache_communicator = _Communicator(
             self.send_to_scheduler, server_args.dp_size
         )
+        print(f"[DEBUG init_communicators] Created flush_cache_communicator with fan_out={server_args.dp_size}")
         self.clear_hicache_storage_communicator = _Communicator(
             self.send_to_scheduler, server_args.dp_size
         )
@@ -217,6 +238,7 @@ class TokenizerCommunicatorMixin:
         )
 
         self._result_dispatcher += self._get_communicator_dispatcher()
+        print(f"[DEBUG init_communicators] Added communicator dispatcher to _result_dispatcher")
 
     def _get_communicator_dispatcher(self: TokenizerManager):
         return TypeBasedDispatcher(
@@ -305,7 +327,12 @@ class TokenizerCommunicatorMixin:
         )
 
     async def flush_cache(self: TokenizerManager) -> FlushCacheReqOutput:
-        return (await self.flush_cache_communicator(FlushCacheReqInput()))[0]
+        print(f"[DEBUG TOKENIZER MIXIN] flush_cache called, starting handle_loop if needed...")
+        self.auto_create_handle_loop()
+        print(f"[DEBUG TOKENIZER MIXIN] flush_cache sending FlushCacheReqInput...")
+        result = (await self.flush_cache_communicator(FlushCacheReqInput()))[0]
+        print(f"[DEBUG TOKENIZER MIXIN] flush_cache got response: {result}")
+        return result
 
     async def clear_hicache_storage(self: TokenizerManager) -> ClearHiCacheReqOutput:
         """Clear the hierarchical cache storage."""

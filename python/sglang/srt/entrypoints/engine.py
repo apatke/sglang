@@ -155,9 +155,13 @@ class Engine(EngineBase):
 
         try:
             self.loop = asyncio.get_running_loop()
+            print(f"[DEBUG ENGINE __init__] Using existing event loop: {self.loop}")
         except RuntimeError:
             self.loop = asyncio.new_event_loop()
             asyncio.set_event_loop(self.loop)
+            print(f"[DEBUG ENGINE __init__] Created new event loop: {self.loop}")
+        
+        print(f"[DEBUG ENGINE __init__] Engine initialization complete!")
 
     def generate(
         self,
@@ -203,6 +207,7 @@ class Engine(EngineBase):
                     f"data_parallel_rank must be less than dp_size: {self.server_args.dp_size}"
                 )
 
+        print(f"[DEBUG ENGINE generate] Called with prompt length={len(prompt) if isinstance(prompt, str) else len(prompt) if prompt else 0}")
         obj = GenerateReqInput(
             text=prompt,
             input_ids=input_ids,
@@ -224,9 +229,11 @@ class Engine(EngineBase):
             data_parallel_rank=data_parallel_rank,
             rid=rid,
         )
+        print(f"[DEBUG ENGINE generate] Created GenerateReqInput, calling generate_request...")
         generator = self.tokenizer_manager.generate_request(obj, None)
 
         if stream:
+            print(f"[DEBUG ENGINE generate] Stream mode, returning generator wrapper")
 
             def generator_wrapper():
                 while True:
@@ -238,7 +245,9 @@ class Engine(EngineBase):
 
             return generator_wrapper()
         else:
+            print(f"[DEBUG ENGINE generate] Non-stream mode, calling run_until_complete on generator.__anext__()...")
             ret = self.loop.run_until_complete(generator.__anext__())
+            print(f"[DEBUG ENGINE generate] Got result! Returning...")
             return ret
 
     async def async_generate(
@@ -391,7 +400,10 @@ class Engine(EngineBase):
         return False
 
     def flush_cache(self):
-        return self.loop.run_until_complete(self.tokenizer_manager.flush_cache())
+        print(f"[DEBUG ENGINE flush_cache] Called, using loop.run_until_complete()...")
+        result = self.loop.run_until_complete(self.tokenizer_manager.flush_cache())
+        print(f"[DEBUG ENGINE flush_cache] Completed! Result={result}")
+        return result
 
     def start_profile(self, **kwargs):
         self.loop.run_until_complete(self.tokenizer_manager.start_profile(**kwargs))

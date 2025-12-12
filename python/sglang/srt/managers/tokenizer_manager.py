@@ -291,14 +291,19 @@ class TokenizerManager(TokenizerCommunicatorMixin):
             self.async_dynamic_batch_tokenizer = None
 
         # Init inter-process communication
+        print(f"[DEBUG TokenizerManager] Initializing ZMQ sockets...")
+        print(f"[DEBUG TokenizerManager] tokenizer_ipc_name={port_args.tokenizer_ipc_name}")
+        print(f"[DEBUG TokenizerManager] scheduler_input_ipc_name={port_args.scheduler_input_ipc_name}")
         context = zmq.asyncio.Context(2)
         self.recv_from_detokenizer = get_zmq_socket(
             context, zmq.PULL, port_args.tokenizer_ipc_name, True
         )
+        print(f"[DEBUG TokenizerManager] Created recv_from_detokenizer (PULL) on {port_args.tokenizer_ipc_name}")
         if self.server_args.tokenizer_worker_num == 1:
             self.send_to_scheduler = get_zmq_socket(
                 context, zmq.PUSH, port_args.scheduler_input_ipc_name, True
             )
+            print(f"[DEBUG TokenizerManager] Created send_to_scheduler (PUSH) on {port_args.scheduler_input_ipc_name}")
         else:
             from sglang.srt.managers.multi_tokenizer_mixin import SenderWrapper
 
@@ -425,6 +430,13 @@ class TokenizerManager(TokenizerCommunicatorMixin):
             ]
         )
         self.init_communicators(server_args)
+        
+        # Add debug fallback handler
+        def debug_fallback(obj):
+            print(f"[DEBUG _result_dispatcher FALLBACK] Unhandled object type={type(obj).__name__}, obj={obj}")
+            return None
+        self._result_dispatcher.add_fallback_fn(debug_fallback)
+        print(f"[DEBUG TokenizerManager __init__] Dispatcher configured with fallback handler")
 
     async def generate_request(
         self,
@@ -522,8 +534,11 @@ class TokenizerManager(TokenizerCommunicatorMixin):
 
             if obj.is_single:
                 tokenized_obj = await self._tokenize_one_request(obj)
+                print(f"[DEBUG TOKENIZER] Sending request rid={obj.rid}, input_ids_len={len(tokenized_obj.input_ids) if hasattr(tokenized_obj, 'input_ids') else 'N/A'}")
                 state = self._send_one_request(obj, tokenized_obj, created_time)
+                print(f"[DEBUG TOKENIZER] Request sent, waiting for response...")
                 async for response in self._wait_one_response(obj, state, request):
+                    print(f"[DEBUG TOKENIZER] Got response for rid={obj.rid}")
                     yield response
             else:
                 async for response in self._handle_batch_request(
@@ -1045,10 +1060,13 @@ class TokenizerManager(TokenizerCommunicatorMixin):
         request: Optional[fastapi.Request] = None,
     ):
         """Wait for the response of one request."""
+        timeout_count = 0
         while True:
             try:
                 await asyncio.wait_for(state.event.wait(), timeout=4)
             except asyncio.TimeoutError:
+                timeout_count += 1
+                print(f"[DEBUG TOKENIZER _wait_one_response] Timeout #{timeout_count} waiting for rid={obj.rid} (4s each)")
                 if (
                     request is not None
                     and not obj.background
@@ -1378,18 +1396,22 @@ class TokenizerManager(TokenizerCommunicatorMixin):
         return background_tasks
 
     def auto_create_handle_loop(self):
+        print(f"[DEBUG auto_create_handle_loop] Called. _chosen_loop is {'SET' if self._chosen_loop is not None else 'NOT SET'}")
         if self._chosen_loop is not None:
             current_loop = get_or_create_event_loop()
+            print(f"[DEBUG auto_create_handle_loop] Loop already exists, checking if same loop...")
             assert (
                 current_loop == self._chosen_loop
             ), f"Please ensure only one event loop is ever used with SGLang. Previous loop: {self._chosen_loop}, current loop: {current_loop}"
             return
 
+        print(f"[DEBUG auto_create_handle_loop] Creating NEW handle_loop task!")
         loop = get_or_create_event_loop()
         self._chosen_loop = loop
         self.asyncio_tasks.add(
             loop.create_task(print_exception_wrapper(self.handle_loop))
         )
+        print(f"[DEBUG auto_create_handle_loop] handle_loop task created and added to asyncio_tasks")
 
         self.event_loop = loop
 
@@ -1536,9 +1558,15 @@ class TokenizerManager(TokenizerCommunicatorMixin):
 
     async def handle_loop(self):
         """The event loop that handles requests"""
+        print(f"[DEBUG handle_loop] STARTED! Waiting for messages from detokenizer/scheduler...")
+        loop_count = 0
         while True:
+            loop_count += 1
+            print(f"[DEBUG handle_loop] Iteration {loop_count}: Waiting for recv_pyobj()...")
             recv_obj = await self.recv_from_detokenizer.recv_pyobj()
+            print(f"[DEBUG handle_loop] RECEIVED object type={type(recv_obj).__name__}")
             self._result_dispatcher(recv_obj)
+            print(f"[DEBUG handle_loop] Dispatched object to _result_dispatcher")
             self.last_receive_tstamp = time.time()
 
     def _add_metric_if_present(
@@ -2466,9 +2494,12 @@ async def print_exception_wrapper(func):
     Sometimes an asyncio function does not print exception.
     We do another wrapper to handle the exception.
     """
+    print(f"[DEBUG print_exception_wrapper] Starting async wrapper for {func}")
     try:
         await func()
-    except Exception:
+        print(f"[DEBUG print_exception_wrapper] {func} completed normally")
+    except Exception as e:
+        print(f"[DEBUG print_exception_wrapper] EXCEPTION in {func}: {e}")
         traceback = get_exception_traceback()
         logger.error(f"TokenizerManager hit an exception: {traceback}")
         if hasattr(func, "__self__") and isinstance(func.__self__, TokenizerManager):
